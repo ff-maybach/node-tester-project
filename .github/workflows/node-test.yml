@@ -1,0 +1,92 @@
+name: Node Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      node_file:
+        description: "节点文件路径（留空=自动选 data/ 或根目录下最新的 .txt）"
+        required: false
+        default: ""
+      regions:
+        description: "要测试的地区，如 TW 或 TW,JP,HK（ALL=全部，耗时很长）"
+        required: false
+        default: "TW"
+      attempts:
+        description: "每个节点测试次数"
+        required: false
+        default: "4"
+      tls:
+        description: "额外测试 TLS 握手"
+        type: boolean
+        required: false
+        default: false
+  push:
+    paths:
+      - "data/**"
+      - "node_tester.py"
+      - ".github/workflows/node-test.yml"
+  schedule:
+    - cron: "0 0 * * *"   # 每天 UTC 00:00（北京时间 08:00），不需要可删除
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      NODE_FILE: ${{ github.event.inputs.node_file }}
+      REGIONS: ${{ github.event.inputs.regions || 'TW' }}
+      ATTEMPTS: ${{ github.event.inputs.attempts || '4' }}
+      USE_TLS: ${{ github.event.inputs.tls || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Select node file
+        id: pick
+        run: |
+          f="$NODE_FILE"
+          if [ -z "$f" ]; then
+            f=$(ls -1t data/*.txt ALL-*.txt 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$f" ] || [ ! -f "$f" ]; then
+            echo "::error::未找到节点文件，请把 .txt 放到 data/ 目录，或在手动触发时填写路径"
+            exit 1
+          fi
+          echo "使用节点文件: $f（$(wc -l < "$f") 行）"
+          echo "file=$f" >> "$GITHUB_OUTPUT"
+
+      - name: Run node_tester
+        env:
+          FILE: ${{ steps.pick.outputs.file }}
+        run: |
+          set -o pipefail
+          args=(-r "$REGIONS" -n "$ATTEMPTS" -o results --no-progress --top 20)
+          if [ "$USE_TLS" = "true" ]; then args+=(--tls); fi
+          python -u node_tester.py "$FILE" "${args[@]}" 2>&1 | tee run.log
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## 节点测试结果"
+            echo "- 地区: $REGIONS ｜ 次数: $ATTEMPTS ｜ TLS: $USE_TLS"
+            echo "- 注意: 延迟是 GitHub Runner（海外机房）到节点的结果，不代表本地网络"
+            echo ""
+            cat results/report.md 2>/dev/null || echo "(无报告)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-test-results
+          path: |
+            results/
+            run.log
+          if-no-files-found: warn
